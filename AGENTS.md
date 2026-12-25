@@ -3,6 +3,9 @@
 Keep changes narrow and preserve backup/restore compatibility. These notes are
 review aids, not a substitute for reading the code on the branch being changed.
 
+Byzantine failures are outside the project's failure model. Do not add checks
+solely to defend against them.
+
 ## Keep these notes useful
 
 - When a task reveals a non-obvious, reusable invariant or failure mode, add or
@@ -65,6 +68,15 @@ timestamp alone cannot establish that. Reservation release remains a separate
 protocol change, not a consequence of ignoring empty directories.
 Removing a sentinel also does not protect a restore that has already read it.
 
+## Greenplum and Cloudberry incremental backups
+
+- The Greenplum AO delta setting must apply before the PostgreSQL bundle skips files by mtime.
+  With AO deltas disabled, a file below the shared-storage threshold can reuse its parent tar copy by mtime.
+  A shared AO object moving into tar needs a full copy even when its mtime matches.
+  Greenplum 6 and Cloudberry heap pages use layout version 14.
+  The shared PostgreSQL page-header check accepts that layout for LSN scans and checksum verification.
+  See `docker/gp_tests/scripts/tests/heap_only_delta_test.sh` for the segment manifests and restore checks.
+
 ## Storage and failure semantics
 
 - Preserve the selected destination and its prefix through wrappers. A guarantee
@@ -77,6 +89,10 @@ Removing a sentinel also does not protect a restore that has already read it.
 - Keep per-storage endpoint discovery, credentials and HTTP transport changes
   isolated. Changing a shared transport can affect an already active primary
   client. Check `pkg/storages/s3/session.go` and its tests.
+- `UploadDto` and `RegularUploader.UploadJSON` request the metadata storage
+  class. Use `WithMetadataStorageClass` for direct metadata uploads, such as
+  PostgreSQL's extended metadata and size journals. The selected S3 destination
+  resolves its own metadata class and falls back to its regular class.
 - Recursive filesystem listings can contain leading slashes. Normalize paths
   before applying protected-prefix filters, and test both forms through wrappers.
 
@@ -95,11 +111,33 @@ Removing a sentinel also does not protect a restore that has already read it.
   prefix/directory scope and frequency. Bound traversal and memory use, stop
   early when possible, and avoid rescanning per WAL or per object. Pagination
   alone does not make a full scan of millions of keys inexpensive.
+- `wal-verify` lists the WAL folder once with `storage.WalkObjects` into a
+  per-timeline sorted segment index (`wal_folder_index.go`, about 8 B/segment).
+  The scanner keeps status/timeline runs, not one entry per segment. Do not
+  reintroduce retained object slices, filename lists, hash sets or per-segment
+  scan records. Compare against the reference scan in
+  `TestWalVerifyIntegrityMatchesReference` and watch
+  `BenchmarkWalVerifyLargeWalFolder` B/op.
 - Listings can still be appropriate, for example to verify that deletion left
   no unexpected objects. Keep such checks scoped to the affected backup prefix,
   outside the steady-state hot path where possible, and account for their cost.
+- Access probes must not use `ListFolder`: on S3 it paginates the whole prefix
+  (or all versions). Use `storage.CheckReadAccess`; S3 sends one ListObjectsV2
+  with `MaxKeys=1` and no delimiter. Wrappers such as `LimitedFolder` must
+  forward it. See `pkg/storages/s3/read_check_test.go`. The multistorage alive
+  checker's `readCheck` still uses `ListFolder`.
+- PostgreSQL/Greenplum copy plans must not enumerate storage roots or shared
+  AO/PAX namespaces to select one backup. Resolve shared keys from manifests,
+  and stat only planned destination keys before publishing anything. See
+  `internal/copy/selected_inventory_test.go`. WAL-directory discovery still
+  preserves the existing timeline/history contract.
 
 ## WAL pipelines
+
+- The daemon can reuse parsed public keys across WAL uploads. Read the
+  configured OpenPGP key file for each upload so replacement is observed, and
+  propagate read or parse errors. Each object still gets a new encryption
+  writer. See `internal/crypto/openpgp/upload_key_cache_test.go`.
 
 - Keep one `pgproto3.Backend` per `wal-send` connection, including startup and
   COPY: it can buffer the next query while reading CopyDone. Hand reading back
@@ -149,9 +187,10 @@ Removing a sentinel also does not protect a restore that has already read it.
   both bounded candidate batches. Before a far-ahead listed WAL, refill nearer
   sequential candidates; follow the listed run only after prediction is exhausted.
   Order eligible retries and pending candidates by filename without blocking
-  other workers on an earlier upload. See
-  `daemon_archiver_progress_test.go` and its sequential-priority, retry-priority
-  and blocked-upload regression tests.
+  other workers on an earlier upload. Refill the next prediction batch before
+  draining newer retries, even when ASM hits consumed the current batch. See
+  `TestDaemonArchiverRetryPriorityAcrossBatches` in `daemon_archiver_progress_test.go`,
+  alongside its sequential-priority and blocked-upload regression tests.
 - When directory reconciliation is due, stop extending the current bounded
   batch so retained far-ahead WALs cannot postpone it indefinitely. Preserve
   the sequential cursor while draining that batch, and track progress for an
@@ -168,6 +207,11 @@ Removing a sentinel also does not protect a restore that has already read it.
 
 ## Validation and handoff
 
+- For external Greenplum backups, a finished backup label belongs to one
+  stanza. The recovery boundary is the common distributed restore point
+  recorded after every component backup. The regression test is
+  `docker/gp_tests/scripts/tests/pgbackrest_full_restore.sh`.
+
 - MongoDB binary and Redis AOF/TS backups share `WALG_BACKUP_FILE_PART_SIZE` and
   `internal/fileparts`.
   A regular composer can leave partially filled tarballs queued; close them before
@@ -183,6 +227,9 @@ Removing a sentinel also does not protect a restore that has already read it.
   race tests for concurrency changes. Use the current Makefile/CI recipes for
   native dependencies and integration tests. Include Greenplum where shared
   PostgreSQL behavior changes.
+- Tests that drive `refill()` manually use `archiveTestManualArchiver` in
+  `daemon_archiver_test.go`. An empty client anchor does not stop the scanner
+  from pruning retries after a notification.
 - PostgreSQL package test initializers export Viper defaults to the environment.
   CLI integration tests must isolate inherited configuration variables; otherwise
   defaults such as `WALG_PG_WAL_SIZE=16` override an explicit 64 MiB config file.

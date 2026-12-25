@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/wal-g/wal-g/internal/ioextensions"
 	"github.com/wal-g/wal-g/internal/limiters"
 	"github.com/wal-g/wal-g/internal/walparser"
+	"github.com/wal-g/wal-g/pkg/storages/storage"
 	"github.com/wal-g/wal-g/utility"
 	"github.com/zeebo/xxh3"
 )
@@ -143,7 +145,7 @@ func (u *StorageUploader) addFile(ctx context.Context,
 	tracelog.DebugLogger.Printf(
 		"%s: ModCount %d, EOF %d, MTime %s match the remote file %s, will skip this file",
 		cfi.Header.Name, remoteFile.ModCount, remoteFile.EOF, remoteFile.MTime, remoteFile.StoragePath)
-	return u.skipAoUpload(cfi, aoMeta, remoteFile.StoragePath, remoteFile.InitialUploadTS, remoteFile.IsIncremented, remoteFile.Checksum)
+	return u.skipAoUpload(ctx, cfi, aoMeta, remoteFile)
 }
 
 func validateFileChecksum(ctx context.Context, path string, oldEOF int64, curEOF int64, previousChecksum string) (string, bool, error) {
@@ -185,12 +187,32 @@ func (u *StorageUploader) UploadedDataSize() (int64, error) {
 	return u.uploader.UploadedDataSize()
 }
 
-func (u *StorageUploader) skipAoUpload(cfi *internal.ComposeFileInfo, aoMeta RelFileMetadata, storageKey string,
-	initialUploadTS time.Time, isIncremented bool, checksum string) error {
-	u.addAoFileMetadata(cfi, storageKey, aoMeta, true, isIncremented, initialUploadTS, checksum)
+func (u *StorageUploader) skipAoUpload(ctx context.Context, cfi *internal.ComposeFileInfo, aoMeta RelFileMetadata,
+	remoteFile *BackupFileDesc) error {
+	storageKey := remoteFile.StoragePath
+	if err := u.extendChainRetention(ctx, storageKey); err != nil {
+		tracelog.WarningLogger.Printf("%s: %v", cfi.Header.Name, err)
+		return err
+	}
+	u.addAoFileMetadata(cfi, storageKey, aoMeta, true, remoteFile.IsIncremented, remoteFile.InitialUploadTS, remoteFile.Checksum)
 	u.bundleFiles.AddSkippedFile(cfi.Header, cfi.FileInfo)
 	tracelog.DebugLogger.Printf("Skipping %s AO relfile (already exists in storage as %s)", cfi.Path, storageKey)
 	return nil
+}
+
+// Reverse makeDeltaFileStorageKey to reach the full file without listing storage.
+func (u *StorageUploader) extendChainRetention(ctx context.Context, key string) error {
+	for {
+		objectPath := path.Join(StoragePath, key)
+		if err := storage.ExtendRetention(ctx, u.uploader.Folder(), objectPath); err != nil {
+			return errors.Wrapf(err, "failed to extend retention for AO object %q", objectPath)
+		}
+		i := strings.LastIndex(key, DeltaDelimiter)
+		if i < 0 {
+			return nil
+		}
+		key = key[:i] + KeySuffix
+	}
 }
 
 func getCheckSum(ctx context.Context, filePath string, eof int64) (string, error) {
@@ -242,6 +264,9 @@ func (u *StorageUploader) regularAoUpload(ctx context.Context,
 func (u *StorageUploader) incrementalAoUpload(ctx context.Context,
 	baseFileStorageKey string,
 	cfi *internal.ComposeFileInfo, aoMeta RelFileMetadata, baseFileEOF int64, initialUploadTS time.Time, checksum string) error {
+	if err := u.extendChainRetention(ctx, baseFileStorageKey); err != nil {
+		return err
+	}
 	storageKey := makeDeltaFileStorageKey(baseFileStorageKey, aoMeta.modCount)
 	tracelog.DebugLogger.Printf("Uploading %s AO relfile delta to %s", cfi.Path, storageKey)
 

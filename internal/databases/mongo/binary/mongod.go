@@ -280,6 +280,73 @@ func (mongodService *MongodService) FixReplset(rsConfig RsConfig) error {
 	return nil
 }
 
+type minValidOpTime struct {
+	TS bson.Timestamp `bson:"ts"`
+	T  int64          `bson:"t"`
+}
+
+type minValidFix struct {
+	id    bson.ObjectID
+	begin minValidOpTime
+	top   minValidOpTime
+}
+
+// Recovery can leave begin unchanged when the stable checkpoint is already at the oplog top.
+func (mongodService *MongodService) minValidFixAfterRecovery() (*minValidFix, error) {
+	ctx := mongodService.Context
+	localDatabase := mongodService.MongoClient.Database(localDB)
+
+	var marker struct {
+		ID               bson.ObjectID   `bson:"_id"`
+		Begin            *minValidOpTime `bson:"begin"`
+		DoingInitialSync bool            `bson:"doingInitialSync"`
+	}
+	err := localDatabase.Collection("replset.minvalid").FindOne(ctx, bson.M{}).Decode(&marker)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, "unable to read local.replset.minvalid")
+	}
+	if marker.DoingInitialSync {
+		return nil, errors.New("mongod skipped oplog recovery because initial sync is in progress")
+	}
+	if marker.Begin == nil {
+		return nil, nil
+	}
+
+	var top minValidOpTime
+	opts := options.FindOne().SetSort(bson.D{{Key: "$natural", Value: -1}}).SetProjection(bson.M{"ts": 1, "t": 1})
+	if err := localDatabase.Collection("oplog.rs").FindOne(ctx, bson.M{}, opts).Decode(&top); err != nil {
+		return nil, errors.Wrap(err, "unable to read the last oplog entry after recovery")
+	}
+	if *marker.Begin == top {
+		return nil, nil
+	}
+	if marker.Begin.TS.After(top.TS) || marker.Begin.T > top.T {
+		return nil, errors.Errorf("local.replset.minvalid.begin %+v is ahead of the oplog top %+v", *marker.Begin, top)
+	}
+	return &minValidFix{id: marker.ID, begin: *marker.Begin, top: top}, nil
+}
+
+func (fix *minValidFix) apply(mongodService *MongodService) error {
+	collection := mongodService.MongoClient.Database(localDB).Collection("replset.minvalid")
+	result, err := collection.UpdateOne(mongodService.Context, bson.M{
+		"_id":              fix.id,
+		"begin.ts":         fix.begin.TS,
+		"begin.t":          fix.begin.T,
+		"doingInitialSync": bson.M{"$ne": true},
+	}, bson.M{"$set": bson.M{"begin": fix.top}})
+	if err != nil {
+		return errors.Wrap(err, "unable to update local.replset.minvalid.begin")
+	}
+	if result.MatchedCount != 1 {
+		return errors.New("local.replset.minvalid changed after oplog recovery")
+	}
+	tracelog.InfoLogger.Printf("Updated local.replset.minvalid.begin from %+v to %+v", fix.begin, fix.top)
+	return nil
+}
+
 func (mongodService *MongodService) FixShardIdentity(shConfig ShConfig) error {
 	ctx := mongodService.Context
 	adminDatabase := mongodService.MongoClient.Database(adminDB)
@@ -334,12 +401,35 @@ func (mongodService *MongodService) FixMongoCfg(mongocfgConfig MongoCfgConfig) e
 	if err != nil {
 		return errors.Wrap(err, "failed to drop config.lockpings collection")
 	}
-	_, err = configDatabase.Collection("shards").DeleteMany(ctx, bson.D{})
-	if err != nil {
-		return errors.Wrap(err, "failed to drop config.shards collection")
+	return fixConfigShards(ctx, configDatabase.Collection("shards"), mongocfgConfig.Shards)
+}
+
+func fixConfigShards(ctx context.Context, shards *mongo.Collection, shardHosts map[string]string) error {
+	shardNames := make([]string, 0, len(shardHosts))
+	for shardName := range shardHosts {
+		shardNames = append(shardNames, shardName)
 	}
-	for shardName, connStr := range mongocfgConfig.Shards {
-		_, err := configDatabase.Collection("shards").InsertOne(ctx, bson.D{{Key: "_id", Value: shardName}, {Key: "host", Value: connStr}})
+
+	_, err := shards.DeleteMany(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$nin", Value: shardNames}}}})
+	if err != nil {
+		return errors.Wrap(err, "failed to delete stale shards from config.shards collection")
+	}
+
+	for shardName, connStr := range shardHosts {
+		res, err := shards.UpdateOne(ctx,
+			bson.D{{Key: "_id", Value: shardName}},
+			bson.D{
+				{Key: "$set", Value: bson.D{{Key: "host", Value: connStr}}},
+				{Key: "$unset", Value: bson.D{{Key: "replSetConfigVersion", Value: ""}}},
+			})
+		if err != nil {
+			return errors.Wrap(err, fmt.Sprintf("unable to update shard info for name '%s'", shardName))
+		}
+		if res.MatchedCount > 0 {
+			continue
+		}
+		tracelog.WarningLogger.Printf("Shard '%s' is missing in config.shards, inserting it with host only", shardName)
+		_, err = shards.InsertOne(ctx, bson.D{{Key: "_id", Value: shardName}, {Key: "host", Value: connStr}})
 		if err != nil {
 			return errors.Wrap(err, fmt.Sprintf("unable to insert shard info for name '%s'", shardName))
 		}

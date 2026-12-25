@@ -11,8 +11,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4signer "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/credentials/ec2rolecreds"
@@ -49,6 +51,10 @@ func loadAWSConfig(ctx context.Context, cfg *Config) (aws.Config, []func(*s3.Opt
 		config.WithRetryer(newRetryerFunc(cfg)),
 	}
 
+	if cfg.SharedConfigFile != "" {
+		loadOpts = append(loadOpts, config.WithSharedConfigFiles([]string{cfg.SharedConfigFile}))
+	}
+
 	requestChecksumCalculation, err := parseRequestChecksumCalculation(cfg.RequestChecksumCalculation)
 	if err != nil {
 		return aws.Config{}, nil, err
@@ -69,8 +75,11 @@ func loadAWSConfig(ctx context.Context, cfg *Config) (aws.Config, []func(*s3.Opt
 		loadOpts = append(loadOpts, config.WithUseDualStackEndpoint(aws.DualStackEndpointStateEnabled))
 	}
 
-	if cfg.LogLevel == "DEVEL" {
+	switch cfg.LogLevel {
+	case "DEVEL":
 		loadOpts = append(loadOpts, config.WithClientLogMode(aws.LogRequest|aws.LogResponse|aws.LogRetries))
+	case "RETRIES":
+		loadOpts = append(loadOpts, config.WithClientLogMode(aws.LogRetries))
 	}
 
 	awsCfg, err := config.LoadDefaultConfig(ctx, loadOpts...)
@@ -129,9 +138,19 @@ func parseResponseChecksumValidation(value string) (aws.ResponseChecksumValidati
 	}
 }
 
+type perRequestV4Signer struct{}
+
+func (perRequestV4Signer) SignHTTP(
+	ctx context.Context, creds aws.Credentials, r *http.Request, payloadHash, service, region string,
+	signingTime time.Time, optFns ...func(*v4signer.SignerOptions),
+) error {
+	return v4signer.NewSigner().SignHTTP(ctx, creds, r, payloadHash, service, region, signingTime, optFns...)
+}
+
 func buildS3Options(cfg *Config, scheme, host string) ([]func(*s3.Options), error) {
 	s3Opts := []func(*s3.Options){
 		func(o *s3.Options) {
+			o.HTTPSignerV4 = perRequestV4Signer{}
 			o.UsePathStyle = cfg.ForcePathStyle
 			o.DisableLogOutputChecksumValidationSkipped = true
 		},
@@ -184,6 +203,8 @@ func applyYCSessionToken(awsCfg *aws.Config, cfg *Config) ([]func(*s3.Options), 
 func buildHTTPClient(cfg *Config, tlsServerName string) (aws.HTTPClient, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = cfg.RequestTimeout
+	transport.MaxIdleConnsPerHost = cfg.MaxIdleConnsPerHost
+	transport.MaxIdleConns = max(transport.MaxIdleConns, cfg.MaxIdleConnsPerHost)
 
 	if tlsServerName != "" {
 		if transport.TLSClientConfig == nil {
@@ -498,27 +519,37 @@ func decodeHeaders(encodedHeaders string) (map[string]string, error) {
 	if !ok {
 		headerList, ok := data.([]interface{})
 		if !ok {
-			return nil, fmt.Errorf("headers expected to be a list in YAML: %w", err)
+			return nil, fmt.Errorf("headers expected to be a mapping or list in YAML, got %T", data)
 		}
-		interfaces = reformHeaderListToMap(headerList)
+		interfaces, err = reformHeaderListToMap(headerList)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	headers := map[string]string{}
 
 	for k, v := range interfaces {
-		headers[k] = v.(string)
+		value, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("header %q value expected to be a string in YAML, got %T", k, v)
+		}
+		headers[k] = value
 	}
 
 	return headers, nil
 }
 
-func reformHeaderListToMap(headerList []interface{}) map[string]interface{} {
+func reformHeaderListToMap(headerList []interface{}) (map[string]interface{}, error) {
 	headers := map[string]interface{}{}
 	for _, header := range headerList {
-		ma := header.(map[string]interface{})
+		ma, ok := header.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("headers list item expected to be a mapping in YAML, got %T", header)
+		}
 		for k, v := range ma {
 			headers[k] = v
 		}
 	}
-	return headers
+	return headers, nil
 }

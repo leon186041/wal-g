@@ -9,6 +9,7 @@ import (
 	"github.com/wal-g/tracelog"
 	"github.com/wal-g/wal-g/internal"
 	"github.com/wal-g/wal-g/internal/crypto"
+	"github.com/wal-g/wal-g/pkg/storages/storage"
 	"github.com/wal-g/wal-g/utility"
 )
 
@@ -91,11 +92,17 @@ func (u *StorageUploader) addFile(ctx context.Context,
 
 	tracelog.DebugLogger.Printf("%s: PAX file already in storage as %s, will skip",
 		cfi.Header.Name, remoteFile.StoragePath)
-	return u.skipUpload(cfi, meta, remoteFile.StoragePath, remoteFile.InitialUploadTS)
+	return u.skipUpload(ctx, cfi, meta, remoteFile.StoragePath, remoteFile.InitialUploadTS)
 }
 
-func (u *StorageUploader) skipUpload(cfi *internal.ComposeFileInfo, meta RelFileMetadata,
+func (u *StorageUploader) skipUpload(ctx context.Context, cfi *internal.ComposeFileInfo, meta RelFileMetadata,
 	storageKey string, initialUploadTS time.Time) error {
+	objectPath := path.Join(StoragePath, storageKey)
+	if err := storage.ExtendRetention(ctx, u.uploader.Folder(), objectPath); err != nil {
+		tracelog.WarningLogger.Printf("%s: failed to extend retention for PAX object %q: %v",
+			cfi.Header.Name, objectPath, err)
+		return err
+	}
 	u.addMetadata(cfi, storageKey, meta, true, initialUploadTS)
 	u.bundleFiles.AddSkippedFile(cfi.Header, cfi.FileInfo)
 	tracelog.DebugLogger.Printf("Skipping %s PAX file (already exists in storage as %s)", cfi.Path, storageKey)

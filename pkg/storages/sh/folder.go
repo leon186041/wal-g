@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 
 	"github.com/pkg/errors"
 	"github.com/wal-g/tracelog"
@@ -62,12 +61,7 @@ func (folder *Folder) ListFolder(_ context.Context) (objects []storage.Object, s
 			continue // Do not list objects that have not been written yet, like S3.
 		}
 
-		object := storage.NewLocalObject(
-			fileInfo.Name(),
-			fileInfo.ModTime(),
-			fileInfo.Size(),
-		)
-		objects = append(objects, object)
+		objects = append(objects, storage.NewLocalObjectFromInfo(fileInfo))
 	}
 
 	return objects, subFolders, err
@@ -115,7 +109,7 @@ func (folder *Folder) Exists(_ context.Context, objectRelativePath string) (bool
 		return false, err
 	}
 
-	objPath := filepath.Join(folder.path, objectRelativePath)
+	objPath := path.Join(folder.path, objectRelativePath)
 	_, err = client.Stat(objPath)
 
 	if os.IsNotExist(err) {
@@ -135,7 +129,7 @@ func (folder *Folder) StatObject(_ context.Context, objectRelativePath string) (
 		return nil, err
 	}
 
-	objPath := filepath.Join(folder.path, objectRelativePath)
+	objPath := path.Join(folder.path, objectRelativePath)
 	info, err := client.Stat(objPath)
 
 	if os.IsNotExist(err) {
@@ -165,8 +159,11 @@ func (folder *Folder) ReadObject(_ context.Context, objectRelativePath string) (
 
 	objPath := path.Join(folder.path, objectRelativePath)
 	file, err := client.Open(objPath)
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, storage.NewObjectNotFoundError(objPath)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open SFTP object %q: %w", objPath, err)
 	}
 
 	return struct {
@@ -187,8 +184,8 @@ func (folder *Folder) PutObject(ctx context.Context, name string, content io.Rea
 		return fmt.Errorf("error generating random postfix: %w", err)
 	}
 
-	absolutePath := filepath.Join(folder.path, name)
-	dirPath := filepath.Dir(absolutePath)
+	absolutePath := path.Join(folder.path, name)
+	dirPath := path.Dir(absolutePath)
 	tmpFilePath := absolutePath + randomSuffix
 	err = client.MkdirAll(dirPath)
 	if err != nil {

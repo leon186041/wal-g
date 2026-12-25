@@ -10,7 +10,7 @@ WAL-G works with Greenplum 6.19+ and Cloudberry 2.0+.
 
 Configuration
 -------------
-WAL-G for Greenplum understands the basic configuration options that are [supported by the WAL-G for Postgres](PostgreSQL.md#Configuration), except the advanced features such as delta backups, remote backups, catchup backup, etc.
+WAL-G for Greenplum understands the basic configuration options that are [supported by the WAL-G for Postgres](PostgreSQL.md#Configuration), except the advanced features such as remote backups and catchup backups.
 
 To configure the backups, the user needs to do two things on each segment host:
 
@@ -87,6 +87,35 @@ Restoration process will automatically fetch all necessary deltas and base backu
 
 Delta computation is based on ModTime of file system and LSN number of pages in datafiles for heap relations and on ModCount + EOF combination for AO/AOCS relations.
 
+* `WALG_GP_AO_DELTA` (default: `true`)
+
+Set this option to `false` on the coordinator to disable AO and AOCS increments on every segment.
+Changed AO files are stored in full.
+Below `WALG_GP_AOSEG_SIZE_THRESHOLD`, WAL-G skips a file if it was backed up in tar and its modification time matches the parent backup.
+Otherwise WAL-G writes the entire file to tar.
+Unchanged complete objects in shared AO storage remain eligible for deduplication.
+Heap relations follow the usual delta backup rules.
+
+##### Create a backup with heap-only deltas
+
+Run the following command on the coordinator to enable heap deltas and disable AO/AOCS deltas.
+
+```bash
+WALG_DELTA_MAX_STEPS=1 \
+WALG_GP_AO_DELTA=false \
+wal-g backup-push --config=/path/to/config.yaml
+```
+
+With the default base selection, the first run against an empty repository automatically creates a full backup.
+With `WALG_DELTA_MAX_STEPS=1`, the second run creates a heap-only delta, the third creates a full backup, and the pattern repeats.
+If the latest backup is already an eligible full backup, the command creates a heap-only delta immediately.
+
+Use `--full` to force a new full backup and start a new chain.
+
+```bash
+wal-g backup-push --full --config=/path/to/config.yaml
+```
+
 ##### Create delta from specific backup
 When creating delta backup (`WALG_DELTA_MAX_STEPS` > 0), WAL-G uses the latest backup as the base by default. This behaviour can be changed via following flags:
 
@@ -135,6 +164,15 @@ Copies a cluster backup, every coordinator/segment backup chain, and the WAL req
 ```bash
 wal-g copy --from=config_from.yaml --to=config_to.yaml --backup-name=LATEST
 ```
+
+Planning lists only the selected backup payload prefixes and their segment WAL
+directories, not the entire storage. Shared AO/PAX objects are looked up by keys
+from the selected manifests. Destination checks use bounded concurrent HEAD/stat
+requests for planned objects, without listing the destination.
+`WALG_COPY_STAT_CONCURRENCY` (default 4) limits these requests and the shared
+AO/PAX lookups.
+WAL directories can still be large: this does not yet remove WAL/history
+enumeration or bound the in-memory plan independently of the selected data.
 
 `--with-history` extends every coordinator/segment WAL stream through the LSN recorded by the newest cluster-wide restore point. WAL-G publishes restore-point metadata only after all referenced streams are present. Repeating the command later adds newly archived WAL and restore points while skipping immutable objects already present at the destination with the same path and size.
 
@@ -244,8 +282,20 @@ wal-g backup-fetch LATEST --in-place --config=/path/to/config.yaml
 ```
 
 #### Delete concurrency
-During the delete execution, WAL-G can process segments in parallel mode. To control, how many segments will be processed simultaneously, use the `WALG_GP_DELETE_CONCURRENCY` setting. The default value is `1`. 
+During the delete execution, WAL-G can process segments in parallel mode. To control, how many segments will be processed simultaneously, use the `WALG_GP_DELETE_CONCURRENCY` setting. The default value is `1`.
 
+#### Temporary files for deletion
+`WALG_DELETE_TEMP_FILE_LIMIT` sets the maximum combined size **in bytes** of temporary
+deletion plans (`wal-g-delete-*`) and reference indexes (`wal-g-references-*`).
+All segments in one WAL-G process share this limit, including during dry runs.
+For example, `WALG_DELETE_TEMP_FILE_LIMIT=1073741824` allows 1 GiB.
+Leave the setting unset or set it to `0` to disable the limit.
+
+Allow space for both the inputs and the output of each sort or merge.
+Prepared deletion plans remain on disk until the operation finishes.
+If a write would exceed the limit, WAL-G stops planning before that write.
+Lowering `WALG_GP_DELETE_CONCURRENCY` can reduce peak disk usage while sorting AO and PAX references.
+On Unix, set `TMPDIR` to an existing writable directory to move these files.
 
 #### AO/AOCS size threshold
 To control the minimal size of the AO/AOCS segment file to be uploaded into the shared storage, use the `WALG_GP_AOSEG_SIZE_THRESHOLD`. The higher this value, the bigger the size of a single backup and the smaller the size of the shared AO/AOCS storage folder. Default value is `1048576 (1MB)`.
@@ -316,3 +366,56 @@ If you want to secect special backup for check, you can add it`s name:
 ```bash
 wal-g check-ao-aocs-length --check-backup --backup-name=backup_name
 ```
+### Restoring a Greenplum 6 cluster from pgBackRest
+
+The GP binary can read a shared repository written by [Arenadata's
+pgBackRest 2.54.2](https://github.com/arenadata/pgbackrest/tree/50901771c9fac025f53c271e4d44de6609963517).
+This is a **component restore** for online format-5 full backups, not a way
+to convert an arbitrary collection of segment backups into a consistent cluster.
+Do not use the native WAL-G backup label, segment prefix, or `LATEST`.
+
+1. On the producer, use one stanza per content (including the coordinator,
+   normally `seg-1`). Use `fork=GPDB`, `compress-type=gz`, `repo1-block=n`;
+   `repo1-bundle=y` is supported. Take a full backup on each primary, e.g.
+   `PGOPTIONS='-c gp_session_role=utility' pgbackrest --stanza=seg0 --type=full backup`.
+   Save the topology and, for each content, its stanza, exact full label and
+   archive ID (`db-version`-`db-id` **of that backup**, e.g. `9.4-1`).
+2. After **all** backups finish, create a unique distributed named restore
+   point using `gp_create_restore_point()` on the coordinator (`gp_pitr` on
+   GP6). Switch WAL on every primary and coordinator; retain and verify
+   archive continuity from each backup through its restore-point record.
+   For an existing backup obtain this metadata from the producer. Do not
+   start if a component or a common recovery target is unaccounted for.
+   See the [Greengage procedure](https://docs.arenadata.io/ru/blog/current/ADB/greengage-backup.html).
+3. Use a separate, offline target with compatible binaries and the same
+   content mapping. On each host run as the database OS user. Point WAL-G
+   at the **repository root**, e.g. `{"WALG_FILE_PREFIX":"/mnt/pgbackrest"}`
+   or `{"WALG_S3_PREFIX":"s3://bucket/repo"}`, using read-only access.
+   The parent directory must exist and the target PGDATA must **not** exist.
+   Example for one primary (substitute its actual metadata):
+
+   ```sh
+   wal-g --config /etc/wal-g/restore.json pgbackrest backup-fetch seg0 20250430-211837F /restore/seg0
+   ```
+
+4. In that component's GP6 `recovery.conf`, configure:
+
+   ```ini
+   restore_command = '/usr/bin/wal-g --config /etc/wal-g/restore.json pgbackrest wal-fetch seg0 9.4-1 "%f" "%p"'
+   recovery_target_name = 'rp_1'
+   ```
+
+   Repeat for each primary and the coordinator, changing stanza/archive ID,
+   **not** the target name. Isolate the target from clients, source hosts and
+   writable source archives. Review restored config/paths, disable archiving
+   to the original repository, sync restored files to disk, then start with
+   the cluster tools. Verify each component reached the named point in its
+   log and validate distributed data before admitting traffic. Rebuild mirrors
+   separately. After a fetch error do not start or reuse its partial PGDATA.
+
+The integration test uses Open-GPDB 6, local repository storage and no
+mirrors. This recipe does not cover GP7, tablespaces, linked paths,
+encrypted repositories, block-incremental, differential or incremental
+backups. It is not a restore procedure for those layouts. A run on Open-GPDB
+is not certification of a specific ADB Enterprise build: rehearse the
+restore with the matching vendor binaries before relying on it.
